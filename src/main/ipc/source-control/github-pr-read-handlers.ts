@@ -5,7 +5,7 @@ import type { TaskSourceContext } from '../../../shared/work-items/task-source-c
 import { getPRCheckDetails } from '../../github/client/check/get-pr-check-details'
 import { getPRChecks } from '../../github/client/check/get-pr-checks'
 import { getPRComments } from '../../github/client/fetch/get-pr-comments'
-import { getRepoSlug, getRepoUpstream } from '../../github/client/fetch/repo-slug-upstream'
+import { getRepoSlugForView, getRepoUpstream } from '../../github/client/fetch/repo-slug-upstream'
 import { resolveReviewThread } from '../../github/client/update/resolve-review-thread'
 import { setPRCommentReaction } from '../../github/client/update/pr-comment-reaction'
 import type { Store } from '../../persistence/loading-store/store'
@@ -20,11 +20,11 @@ export function registerGitHubPRReadHandlers(store: Store, ipc: IpcHandleRegistr
   ipc.handle('gh:repoSlug', (_event, args: { repoPath: string }) => {
     const repo = assertRegisteredGitHubRepo(args, store)
     const localGitOptions = getGitHubLocalGitOptionArgs(store, repo)[0]
-    return localGitOptions
-      ? getRepoSlug(repo.path, getGitHubRepoConnectionId(repo), {
-          localGitExecOptions: localGitOptions
-        })
-      : getRepoSlug(repo.path, getGitHubRepoConnectionId(repo))
+    return getRepoSlugForView(
+      repo.path,
+      getGitHubRepoConnectionId(repo),
+      localGitOptions ? { localGitExecOptions: localGitOptions } : {}
+    )
   })
 
   ipc.handle('gh:repoUpstream', (_event, args: { repoPath: string }) => {

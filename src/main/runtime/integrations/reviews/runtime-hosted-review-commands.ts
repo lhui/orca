@@ -10,7 +10,10 @@ import type {
 import type { Repo } from '../../../../shared/repository/repo-types'
 import type { HostPROutcomeRecorder } from '../../../github/pull-requests/refresh/host-pr-cache-backfill'
 import type { DeviceScope } from '../../../../shared/remote-runtime/session-graph/runtime-session-contracts'
-import { getRepoSlug, getRepoUpstream } from '../../../github/client/fetch/repo-slug-upstream'
+import {
+  getRepoSlugForView,
+  getRepoUpstream
+} from '../../../github/client/fetch/repo-slug-upstream'
 import {
   admissionTierForRefreshReason,
   bypassesFreshnessDelay
@@ -66,9 +69,7 @@ export class RuntimeHostedReviewCommands {
     const repo = await this.deps.resolveRepo(repoSelector)
     const options = this.deps.getExecutionOptions(repo)
     const connectionId = hostedReviewSshConnectionId(getStoredRepoExecutionHostId(repo))
-    return options
-      ? getRepoSlug(repo.path, connectionId, options)
-      : getRepoSlug(repo.path, connectionId)
+    return getRepoSlugForView(repo.path, connectionId, options ?? {})
   }
 
   async getRepoUpstream(repoSelector: string): Promise<GitHubOwnerRepo | null> {
