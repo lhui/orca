@@ -16,6 +16,8 @@ use serde::{Deserialize, Serialize};
 #[cfg(unix)]
 use std::collections::VecDeque;
 use std::io::{self, Read, Write};
+#[cfg(unix)]
+use std::sync::atomic::AtomicU32;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 #[cfg(unix)]
@@ -27,6 +29,10 @@ use std::time::Instant;
 use std::os::unix::io::{AsRawFd, RawFd};
 
 const READ_BUF_SIZE: usize = 64 * 1024;
+#[cfg(unix)]
+const MIN_STREAM_READ_BYTES: usize = 1024;
+#[cfg(unix)]
+const MAX_PAIRED_READ_BYTES: usize = 16 * 1024;
 pub const MAX_SESSION_META_BYTES: usize = 16 * 1024;
 const MAX_PENDING_WRITE_BYTES: usize = 16 * 1024 * 1024;
 #[cfg(windows)]
@@ -1549,8 +1555,22 @@ impl PtySession {
     }
 
     #[cfg(unix)]
+    fn reader_is_unpaused(&self) -> bool {
+        let state = self.pause_gate.0.lock().unwrap_or_else(|e| e.into_inner());
+        !state.paused && !state.closed
+    }
+
+    #[cfg(unix)]
     fn run_unix_reader(&self, mut reader_file: std::fs::File, emit_data: DataCallback) {
+        // Only interleaved bulk streams benefit from fewer trips through the shared writer.
+        static LAST_STREAM_PTY: AtomicU32 = AtomicU32::new(0);
+
         let read_fd = reader_file.as_raw_fd();
+        let can_pair_reads = cfg!(target_os = "linux") && {
+            // SAFETY: reader_file owns this descriptor for the reader's lifetime.
+            let flags = unsafe { libc::fcntl(read_fd, libc::F_GETFL) };
+            flags >= 0 && flags & libc::O_NONBLOCK != 0
+        };
         let wakeup_fd = self.wakeup.read_fd;
         let mut buf = vec![0u8; READ_BUF_SIZE];
         let mut post_exit_deadline: Option<Instant> = None;
@@ -1613,12 +1633,18 @@ impl PtySession {
                 != 0
             {
                 let mut eof = false;
+                let mut streaming = false;
+                let mut pending = None;
                 loop {
                     if self.disposed.load(Ordering::Acquire) {
                         eof = true;
                         break;
                     }
-                    match reader_file.read(&mut buf) {
+                    let target = match pending {
+                        Some((len, _)) => &mut buf[len..],
+                        None => &mut buf[..],
+                    };
+                    match reader_file.read(target) {
                         Ok(0) => {
                             eof = true;
                             break;
@@ -1629,7 +1655,31 @@ impl PtySession {
                             if fg_pgid > 0 {
                                 self.last_fg_pgid.store(fg_pgid, Ordering::Release);
                             }
-                            emit_data(self.pty_id, fg_pgid, &buf[..n]);
+                            let bulk = can_pair_reads && n >= MIN_STREAM_READ_BYTES;
+                            let interleaved = bulk
+                                && LAST_STREAM_PTY.swap(self.pty_id, Ordering::Relaxed)
+                                    != self.pty_id;
+                            // Send the first read after poll immediately. Pair at most two ready reads.
+                            if let Some((len, group)) = pending.take() {
+                                if group == fg_pgid && len + n <= MAX_PAIRED_READ_BYTES {
+                                    emit_data(self.pty_id, group, &buf[..len + n]);
+                                } else {
+                                    emit_data(self.pty_id, group, &buf[..len]);
+                                    emit_data(self.pty_id, fg_pgid, &buf[len..len + n]);
+                                }
+                            } else if streaming
+                                && interleaved
+                                && fg_pgid > 0
+                                && n <= MAX_PAIRED_READ_BYTES / 2
+                                && self.is_alive.load(Ordering::Acquire)
+                                && self.reader_is_unpaused()
+                            {
+                                pending = Some((n, fg_pgid));
+                                continue;
+                            } else {
+                                emit_data(self.pty_id, fg_pgid, &buf[..n]);
+                            }
+                            streaming = bulk;
                             if !self.is_alive.load(Ordering::Acquire) {
                                 let now = Instant::now();
                                 let hard = *post_exit_hard_deadline
@@ -1645,13 +1695,21 @@ impl PtySession {
                                 break;
                             }
                         }
-                        Err(ref err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(ref err) if err.kind() == io::ErrorKind::Interrupted => {
+                            if pending.is_some() {
+                                break;
+                            }
+                            continue;
+                        }
                         Err(ref err) if err.kind() == io::ErrorKind::WouldBlock => break,
                         Err(_) => {
                             eof = true;
                             break;
                         }
                     }
+                }
+                if let Some((len, group)) = pending {
+                    emit_data(self.pty_id, group, &buf[..len]);
                 }
                 if eof {
                     break;
