@@ -1,4 +1,4 @@
-name: Measure Windows Rust packaging inputs
+name: Validate the Windows Rust cache without saving
 'on':
   workflow_dispatch: null
 cache-mode: read
@@ -19,125 +19,44 @@ jobs:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
-      - name: Resolve the Windows Rust build scope
-        id: rust-scope
-        shell: bash
-        run: node config/scripts/native-build/windows/windows-rust-build-scope.mjs >> "$GITHUB_OUTPUT"
-      - name: Cache Windows CLI launcher
-        uses: actions/cache/restore@v5
+      - name: Warm helpers and dependencies without saving
+        uses: ./.github/actions/prepare-windows-package-rust
         with:
-          path: 'native/windows-cli-launcher/.build
-
-            native/windows-cli-launcher/target
-
-            native/windows-agent-hook/.build
-
-            native/windows-agent-hook/target
-
-            native/orca-terminal-host/.build
-
-            native/orca-terminal-host/target
-
-            ~/.cargo/registry
-
-            '
-          key:
-            windows-cli-launcher-v3-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust-scope.outputs.toolchain }}-${{ steps.rust-scope.outputs.app-version
-            }}-${{ hashFiles('native/windows-cli-launcher/src/**', 'native/windows-cli-launcher/build.rs', 'native/windows-cli-launcher/Cargo.toml', 'native/windows-cli-launcher/Cargo.lock',
-            'native/windows-cli-launcher/app.manifest', 'native/windows-cli-launcher/.cargo/**', 'native/windows-agent-hook/src/**', 'native/windows-agent-hook/build.rs',
-            'native/windows-agent-hook/Cargo.toml', 'native/windows-agent-hook/Cargo.lock', 'native/windows-agent-hook/app.manifest', 'native/windows-agent-hook/.cargo/**',
-            'native/orca-terminal-host/src/**', 'native/orca-terminal-host/Cargo.toml', 'native/orca-terminal-host/Cargo.lock', 'native/orca-terminal-host/.cargo/**',
-            'config/scripts/native-build/windows/build-windows-cli-launcher.mjs', 'config/scripts/native-build/windows/build-windows-agent-hook.mjs', 'config/scripts/native-build/windows/windows-rust-executable-build.mjs',
-            'config/scripts/native-build/windows/windows-pe-imports.mjs', 'config/scripts/native-build/build-orca-terminal-host.mjs', 'config/scripts/native-build/rust-binary-build.mjs',
-            'resources/build/icon.ico') }}
-          restore-keys:
-            'windows-cli-launcher-v3-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust-scope.outputs.toolchain }}-
-
-            '
-      - name: Ensure the Rust toolchain for the Windows CLI launcher
+          warm: 'true'
+      - name: Verify only dependencies will be reused
         shell: pwsh
-        run:
-          "if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {\n  rustup toolchain install stable --profile minimal\n  rustup default stable\n\
-          }\ncargo --version\n"
-      - name: Build the Windows agent hook
-        shell: bash
-        run: node config/scripts/native-build/windows/build-windows-agent-hook.mjs
-      - name: Inspect baseline files
-        shell: bash
-        run: 'set -euo pipefail
+        run: '$ErrorActionPreference = ''Stop''
 
-          du -sh native/{windows-agent-hook,windows-cli-launcher,orca-terminal-host}/{target,.build} ~/.cargo/registry/* || true
+          $deps = Get-ChildItem native/windows-agent-hook/target/debug/deps -File
 
-          du -sh native/windows-agent-hook/target/* || true
+          if ($deps | Where-Object Name -Match ''orca_agent_hook'') { throw "hook tests retained" }
 
-          command -v zstd
+          if (-not ($deps | Where-Object Name -Match ''winresource.*rlib'')) { throw "expected winresource" }
 
-          /usr/bin/tar --version | head -1
+          $paths = @(''native/windows-cli-launcher/.build'',''native/windows-agent-hook/.build'',''native/windows-agent-hook/target/debug'',''native/orca-terminal-host/.build'',''~/.cargo/registry/cache'',''~/.cargo/registry/index'')
+
+          $bytes = (Get-ChildItem -Path $paths -File -Recurse -Force | Measure-Object Length -Sum).Sum
+
+          Write-Host "Inputs $bytes bytes"
+
+          if ($bytes -gt 40MB -or $bytes -eq 0) { throw "Unexpected size" }
 
           '
-      - name: Test the Windows agent hook
-        shell: bash
-        env:
-          ORCA_HOOK_BUILD_VERSION: 0.0.0
-        run: cargo test --locked --manifest-path native/windows-agent-hook/Cargo.toml
-      - name: Build the Windows CLI launcher
-        shell: bash
-        run: node config/scripts/native-build/windows/build-windows-cli-launcher.mjs
-      - name: Build the Windows Rust PTY terminal host
-        shell: bash
-        run: node config/scripts/native-build/build-orca-terminal-host.mjs
-      - name: Prepare reusable test dependencies
-        shell: bash
-        run: 'set -euo pipefail
-
-          du -sh native/windows-agent-hook/target/debug/*
-
-          mv native/windows-agent-hook/target/debug "$RUNNER_TEMP/baseline-debug"
-
-          cargo test --locked --no-run --manifest-path native/windows-agent-hook/Cargo.toml
-
-          du -sh native/windows-agent-hook/target/debug/*
-
-          '
-        env:
-          CARGO_INCREMENTAL: '0'
-          CARGO_PROFILE_TEST_DEBUG: '0'
-          ORCA_HOOK_BUILD_VERSION: 0.0.0
       - name: Round-trip selected paths
         shell: bash
         run:
           "set -euo pipefail\nout=\"$(mktemp -d)\"\npaths=(native/windows-agent-hook/.build native/windows-cli-launcher/.build native/orca-terminal-host/.build\
-          \ native/windows-agent-hook/target/debug)\ncrates=(.cargo/registry/cache .cargo/registry/index)\n/usr/bin/tar --force-local -cf \"$out/candidate.tar\"\
-          \ \"${paths[@]}\" -C \"$HOME\" \"${crates[@]}\"\nzstd -q -T0 \"$out/candidate.tar\"\nwc -c \"$out\"/candidate.*\nfor crate in windows-agent-hook\
-          \ windows-cli-launcher orca-terminal-host; do\n  mv \"native/$crate/.build\" \"$out/$crate-release\"\n  if [[ -d \"native/$crate/target\" ]]; then\
-          \ mv \"native/$crate/target\" \"$out/$crate-target\"; fi\ndone\nmv \"$HOME/.cargo/registry\" \"$out/registry\"\ngit ls-files -z native/windows-agent-hook\
-          \ native/windows-cli-launcher native/orca-terminal-host | xargs -0 touch\n/usr/bin/tar --force-local -xf \"$out/candidate.tar.zst\" --zstd \"${paths[@]}\"\
-          \n/usr/bin/tar --force-local -xf \"$out/candidate.tar.zst\" --zstd -C \"$HOME\" .cargo/registry/cache .cargo/registry/index\ndu -sh \"${paths[@]}\"\
-          \ ~/.cargo/registry/*\n"
+          \ native/windows-agent-hook/target/debug)\ncrates=(.cargo/registry/cache .cargo/registry/index)\n/usr/bin/tar --force-local -cf \"$out/candidate.tar\" \"\
+          ${paths[@]}\" -C \"$HOME\" \"${crates[@]}\"\nzstd -q -T0 \"$out/candidate.tar\"\nwc -c \"$out\"/candidate.*\nfor crate in windows-agent-hook windows-cli-launcher\
+          \ orca-terminal-host; do\n  mv \"native/$crate/.build\" \"$out/$crate-release\"\n  if [[ -d \"native/$crate/target\" ]]; then mv \"native/$crate/target\"\
+          \ \"$out/$crate-target\"; fi\ndone\nmv \"$HOME/.cargo/registry\" \"$out/registry\"\ngit ls-files -z native/windows-agent-hook native/windows-cli-launcher\
+          \ native/orca-terminal-host | xargs -0 touch\n/usr/bin/tar --force-local -xf \"$out/candidate.tar.zst\" --zstd \"${paths[@]}\"\n/usr/bin/tar --force-local\
+          \ -xf \"$out/candidate.tar.zst\" --zstd -C \"$HOME\" .cargo/registry/cache .cargo/registry/index\ndu -sh \"${paths[@]}\" ~/.cargo/registry/*\n"
         env:
           CARGO_INCREMENTAL: '0'
           CARGO_PROFILE_TEST_DEBUG: '0'
           ORCA_HOOK_BUILD_VERSION: 0.0.0
-      - name: After restore - Build the Windows agent hook
-        shell: bash
-        run: node config/scripts/native-build/windows/build-windows-agent-hook.mjs
-        env:
-          CARGO_NET_OFFLINE: 'true'
-      - name: After restore - Test the Windows agent hook
-        shell: bash
-        env:
-          ORCA_HOOK_BUILD_VERSION: 0.0.0
-          CARGO_NET_OFFLINE: 'true'
-          CARGO_INCREMENTAL: '0'
-          CARGO_PROFILE_TEST_DEBUG: '0'
-        run: cargo test --locked --manifest-path native/windows-agent-hook/Cargo.toml
-      - name: After restore - Build the Windows CLI launcher
-        shell: bash
-        run: node config/scripts/native-build/windows/build-windows-cli-launcher.mjs
-        env:
-          CARGO_NET_OFFLINE: 'true'
-      - name: After restore - Build the Windows Rust PTY terminal host
-        shell: bash
-        run: node config/scripts/native-build/build-orca-terminal-host.mjs
+      - name: Consume helpers offline
+        uses: ./.github/actions/prepare-windows-package-rust
         env:
           CARGO_NET_OFFLINE: 'true'
